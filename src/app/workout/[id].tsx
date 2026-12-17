@@ -1,4 +1,7 @@
 import {
+  AccessibilityInfo,
+  Animated,
+  Easing,
   View,
   Text,
   ScrollView,
@@ -6,12 +9,19 @@ import {
   StyleSheet,
   Platform,
   TextInput,
+  Image,
+  useWindowDimensions,
 } from 'react-native';
-import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { useTheme } from '@/context/ThemeContext';
-import { useState, useEffect } from 'react';
+import { useCallback, useRef, useState, useEffect } from 'react';
 import { WebView } from 'react-native-webview';
-import { createWorkout, fetchWorkout, updateWorkout } from '@/services/api';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as ImagePicker from 'expo-image-picker';
+import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
+import { cacheProgramWorkoutTitle, createWorkout, fetchProgram, fetchWorkout, fetchWorkoutHeaderImage, getCachedProgram, saveProgramImage, updateWorkout } from '@/services/api';
+import { ProgramDetails } from '../program/[id]';
+import { getCompletedWorkoutIds, setWorkoutCompleted } from '@/services/workoutProgress';
 
 
 
@@ -86,6 +96,7 @@ function WorkoutBuilder({
   programId,
   dark,
   initial,
+  headerEditor,
   onSaved,
   onCancel,
 }: {
@@ -93,6 +104,7 @@ function WorkoutBuilder({
   programId: string;
   dark: boolean;
   initial?: any;
+  headerEditor: React.ReactNode;
   onSaved: (workout: any) => void;
   onCancel?: () => void;
 }) {
@@ -185,6 +197,7 @@ function WorkoutBuilder({
     setSaving(false);
 
     if (result?._id) {
+      cacheProgramWorkoutTitle(programId, result._id, result.title);
       onSaved(result);
     } else if (result === null) {
       setError("Can't reach the server. Make sure the API is running.");
@@ -202,6 +215,7 @@ function WorkoutBuilder({
       <TextInput style={[builderStyles.input, dark && builderStyles.darkInput]} placeholder="Workout title" placeholderTextColor={dark ? '#888' : '#aaa'} value={title} onChangeText={setTitle} />
       <TextInput style={[builderStyles.input, dark && builderStyles.darkInput]} placeholder="Short description (optional)" placeholderTextColor={dark ? '#888' : '#aaa'} value={subtitle} onChangeText={setSubtitle} />
 
+      {headerEditor}
       {sections.map((section, sectionIndex) => (
         <View key={sectionIndex} style={[builderStyles.section, dark && builderStyles.darkSection]}>
           <View style={builderStyles.rowBetween}>
@@ -243,24 +257,245 @@ function WorkoutBuilder({
 
 export default function WorkoutDetailScreen() {
   const { darkMode: dark, isAdmin } = useTheme();
-  const { id, programId } = useLocalSearchParams();
+  const { id, programId, restDay } = useLocalSearchParams<{ id: string; programId?: string; restDay?: string }>();
+  const isRestDay = restDay === 'true';
   const [workout, setWorkout] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [editing, setEditing] = useState(false);
+  const [completion, setCompletion] = useState<{ id: string; completed: boolean } | null>(null);
+  const [savingCompletion, setSavingCompletion] = useState(false);
+  const [completionError, setCompletionError] = useState('');
+  const [headerPhoto, setHeaderPhoto] = useState<{ programId: string; image: string | null } | null>(null);
+  const [savingHeader, setSavingHeader] = useState(false);
+  const [headerFeedback, setHeaderFeedback] = useState('');
+  const exitProgress = useRef(new Animated.Value(0)).current;
+  const exiting = useRef(false);
+  const [exitPreview, setExitPreview] = useState<{ program: any; completedIds: string[] } | null>(null);
+  const { width } = useWindowDimensions();
   const router = useRouter();
   const linkedProgramId =
     (programId as string) ?? (id as string).replace(/-w\d+-d\d+$/, '');
   const returnToRoutine = () =>
     router.push(`/program/${encodeURIComponent(linkedProgramId)}?tab=workouts` as any);
 
-  useEffect(() => {
-    const loadWorkout = async () => {
-      const data = await fetchWorkout(id as string);
-      setWorkout(data);
-      setLoading(false);
+  useFocusEffect(useCallback(() => {
+    exitProgress.setValue(0);
+    exiting.current = false;
+    setExitPreview(null);
+    return () => {
+      exiting.current = false;
+      exitProgress.stopAnimation();
     };
-    loadWorkout();
-  }, [id]);
+  }, [exitProgress, id, isRestDay]));
+
+  const closeWorkout = async () => {
+    if (exiting.current) return;
+    exiting.current = true;
+    const [reduceMotion, program, completedIds] = await Promise.all([
+      AccessibilityInfo.isReduceMotionEnabled().catch(() => false),
+      getCachedProgram(linkedProgramId) ?? fetchProgram(linkedProgramId),
+      getCompletedWorkoutIds(),
+    ]);
+    if (!exiting.current) return;
+    if (reduceMotion || !program) {
+      returnToRoutine();
+      return;
+    }
+    setExitPreview({ program, completedIds });
+  };
+
+  useEffect(() => {
+    if (!exitPreview) return;
+    const frame = requestAnimationFrame(() => {
+      Animated.timing(exitProgress, {
+        toValue: 1,
+        duration: 180,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: Platform.OS !== 'web',
+      }).start(({ finished }) => {
+        if (finished && exiting.current) {
+          router.navigate({ pathname: '/program/[id]', params: { id: linkedProgramId, tab: 'workouts' } });
+        }
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [exitPreview, exitProgress, linkedProgramId, router]);
+
+  const detailStyle = [
+    styles.container,
+    dark && styles.darkContainer,
+    {
+      transform: [{
+        translateX: exitProgress.interpolate({
+          inputRange: [0, 1],
+          outputRange: [0, (width + Math.min(width, 600)) / 2],
+        }),
+      }],
+    },
+  ];
+
+  const renderDayScreen = (content: React.ReactNode) => (
+    <View style={styles.transitionScreen}>
+      {exitPreview && (
+        <View style={StyleSheet.absoluteFill} pointerEvents="none" importantForAccessibility="no-hide-descendants" accessibilityElementsHidden>
+          <ProgramDetails id={linkedProgramId} showWorkouts preview={exitPreview} />
+        </View>
+      )}
+      <Animated.View style={detailStyle} pointerEvents={exitPreview ? 'none' : 'auto'}>
+        {content}
+      </Animated.View>
+    </View>
+  );
+
+  useFocusEffect(useCallback(() => {
+    let active = true;
+    fetchWorkoutHeaderImage(linkedProgramId).then((image) => {
+      if (active) setHeaderPhoto({ programId: linkedProgramId, image });
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [id, linkedProgramId]));
+
+  const sharedImage = headerPhoto?.programId === linkedProgramId ? headerPhoto.image : null;
+  const chooseHeaderPhoto = async () => {
+    if (!isAdmin || savingHeader) return;
+    setSavingHeader(true);
+    setHeaderFeedback('');
+    try {
+      const selection = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'] });
+      if (selection.canceled) return;
+      const token = await AsyncStorage.getItem('adminToken');
+      if (!token) throw new Error('Sign in again as an admin, then choose the header photo.');
+      const photo = selection.assets[0];
+      const editor = ImageManipulator.manipulate(photo.uri);
+      if (Math.max(photo.width, photo.height) > 1200) {
+        editor.resize(photo.width >= photo.height ? { width: 1200 } : { height: 1200 });
+      }
+      const resized = await editor.renderAsync();
+      const file = await resized.saveAsync({ format: SaveFormat.JPEG, compress: 0.7, base64: true });
+      if (!file.base64) throw new Error('Could not read this photo. Try another image.');
+      const image = `data:image/jpeg;base64,${file.base64}`;
+      await saveProgramImage(linkedProgramId, image, token, 'workout-header');
+      setHeaderPhoto({ programId: linkedProgramId, image });
+      setHeaderFeedback('Header photo saved for this program.');
+    } catch (error) {
+      setHeaderFeedback(error instanceof Error ? error.message : 'Could not save the header photo.');
+    } finally {
+      setSavingHeader(false);
+    }
+  };
+
+  const headerEditor = (
+    <View style={[builderStyles.section, dark && builderStyles.darkSection]}>
+      <Text style={[builderStyles.sectionHeading, dark && styles.darkText]}>Shared header photo</Text>
+      <Text style={[styles.completionStatus, dark && styles.darkText]}>
+        Applies to every workout and rest day in this program. Saves when you select a photo.
+      </Text>
+      {sharedImage && <Image source={{ uri: sharedImage }} style={styles.headerPreview} resizeMode="cover" />}
+      <TouchableOpacity accessibilityRole="button" style={styles.completionButton} disabled={savingHeader} onPress={chooseHeaderPhoto}>
+        <Text style={styles.startButtonText}>
+          {savingHeader ? 'Choosing or saving…' : sharedImage ? 'Change shared photo' : 'Add shared photo'}
+        </Text>
+      </TouchableOpacity>
+      {!!headerFeedback && <Text accessibilityLiveRegion="polite" style={[styles.completionStatus, dark && styles.darkText]}>{headerFeedback}</Text>}
+    </View>
+  );
+
+  const renderHeader = (title: string, subtitle?: string) => (
+    <View style={styles.hero}>
+      {sharedImage && (
+        <>
+          <Image source={{ uri: sharedImage }} style={styles.heroPhoto} resizeMode="cover" />
+          <View style={styles.heroShade} />
+        </>
+      )}
+      <View style={styles.heroOverlay}>
+        <Text style={styles.heroTitle}>{title}</Text>
+        {!!subtitle && <Text style={styles.heroSubtitle}>{subtitle}</Text>}
+      </View>
+      <TouchableOpacity
+        accessibilityRole="button"
+        accessibilityLabel="Back to Routine"
+        style={styles.closeButton}
+        onPress={closeWorkout}>
+        <Text style={styles.closeText}>×</Text>
+      </TouchableOpacity>
+    </View>
+  );
+
+  useEffect(() => {
+    setEditing(false);
+    if (isRestDay) return;
+
+    let active = true;
+    setLoading(true);
+    fetchWorkout(id).then((data) => {
+      if (active) {
+        setWorkout(data);
+        setLoading(false);
+      }
+    });
+    return () => { active = false; };
+  }, [id, isRestDay]);
+
+  useFocusEffect(useCallback(() => {
+    let active = true;
+    setCompletion(null);
+    setCompletionError('');
+    getCompletedWorkoutIds().then((ids) => {
+      if (active) setCompletion({ id, completed: ids.includes(id) });
+    });
+    return () => { active = false; };
+  }, [id]));
+
+  const dayCompletion = completion?.id === id ? completion : null;
+  const updateCompletion = async () => {
+    if (!dayCompletion || savingCompletion) return;
+    const completed = !dayCompletion.completed;
+    setSavingCompletion(true);
+    setCompletionError('');
+    const saved = await setWorkoutCompleted(id, completed);
+    if (saved) {
+      setCompletion({ id, completed });
+    } else {
+      setCompletionError('Could not save your progress. Try again.');
+    }
+    setSavingCompletion(false);
+  };
+
+  const completionButton = (
+    <>
+      {completionError ? (
+        <Text style={[styles.completionStatus, dark && styles.darkText]} accessibilityRole="alert">
+          {completionError}
+        </Text>
+      ) : null}
+      <TouchableOpacity
+        accessibilityRole="button"
+        style={[styles.completionButton, (!dayCompletion || savingCompletion) && { opacity: 0.6 }]}
+        disabled={!dayCompletion || savingCompletion}
+        onPress={updateCompletion}>
+        <Text style={styles.startButtonText}>
+          {savingCompletion ? 'Saving…' : dayCompletion?.completed ? 'Mark incomplete' : 'Mark complete'}
+        </Text>
+      </TouchableOpacity>
+    </>
+  );
+
+  if (isRestDay) {
+    return renderDayScreen(
+      <>
+        {renderHeader('Rest Day')}
+        <ScrollView contentContainerStyle={styles.restDayContent}>
+          {dayCompletion && (
+            <Text style={[styles.completionStatus, dark && styles.darkText]}>
+              {dayCompletion.completed ? 'Complete' : 'Incomplete'}
+            </Text>
+          )}
+          {completionButton}
+        </ScrollView>
+      </>
+    );
+  }
 
   if (loading) {
     return (
@@ -276,23 +511,19 @@ if (!workout) {
   if (isAdmin) {
     const workoutId = id as string;
     const linkedProgramId = (programId as string) ?? workoutId.replace(/-w\d+-d\d+$/, '');
-    return <WorkoutBuilder id={workoutId} programId={linkedProgramId} dark={dark} onSaved={setWorkout} />;
+    return <WorkoutBuilder id={workoutId} programId={linkedProgramId} dark={dark} headerEditor={headerEditor} onSaved={setWorkout} />;
   }
 
-  return (
-    <View style={[styles.container, dark && styles.darkContainer]}>
-      <View style={styles.closeButton}>
-        <TouchableOpacity style={styles.closeButtonContent} onPress={returnToRoutine}>
-          <Text style={styles.closeText}>←</Text>
-        </TouchableOpacity>
-      </View>
+  return renderDayScreen(
+    <>
+      {renderHeader('Workout')}
       <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 20 }}>
         <Text style={{ fontSize: 48 }}>🚧</Text>
         <Text style={[styles.heroTitle, { color: dark ? '#fff' : '#111', textAlign: 'center', marginTop: 16 }]}>
           Coming Soon!
         </Text>
       </View>
-    </View>
+    </>
   );
 }
 
@@ -300,9 +531,10 @@ if (!workout) {
     return (
       <WorkoutBuilder
         id={id as string}
-        programId={programId as string}
+        programId={linkedProgramId}
         dark={dark}
         initial={workout}
+        headerEditor={headerEditor}
         onSaved={(saved) => {
           setWorkout(saved);
           setEditing(false);
@@ -312,22 +544,10 @@ if (!workout) {
     );
   }
 
-  return (
-    <View style={[styles.container, dark && styles.darkContainer]}>
+  return renderDayScreen(
+    <>
       {/* Hero */}
-      <View style={styles.hero}>
-        <View style={styles.heroOverlay}>
-          <Text style={styles.heroTitle}>{workout.title.toUpperCase()}</Text>
-          <Text style={styles.heroSubtitle}>{workout.subtitle}</Text>
-        </View>
-      </View>
-
-      {/* Back Button */}
-      <View style={styles.closeButton}>
-        <TouchableOpacity style={styles.closeButtonContent} onPress={returnToRoutine}>
-          <Text style={styles.closeText}>←</Text>
-        </TouchableOpacity>
-      </View>
+      {renderHeader(workout.title.toUpperCase(), workout.subtitle)}
 
       {isAdmin && (
         <TouchableOpacity style={styles.editButton} onPress={() => setEditing(true)}>
@@ -360,12 +580,26 @@ if (!workout) {
           onPress={() => router.push(`/workout-session/${encodeURIComponent(id as string)}?programId=${encodeURIComponent(linkedProgramId)}&session=${Date.now()}` as any)}>
           <Text style={styles.startButtonText}>Start Workout</Text>
         </TouchableOpacity>
+        {completionButton}
       </View>
-    </View>
+    </>
   );
 }
 
 const styles = StyleSheet.create({
+  transitionScreen: { flex: 1, overflow: 'hidden' },
+  restDayContent: { padding: 24 },
+  heroPhoto: { ...StyleSheet.absoluteFillObject, width: '100%', height: '100%' },
+  heroShade: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.48)' },
+  headerPreview: { width: '100%', height: 120, borderRadius: 8, marginTop: 12 },
+  completionStatus: { color: '#111', marginTop: 8 },
+  completionButton: {
+    backgroundColor: '#0057b8',
+    borderRadius: 12,
+    padding: 14,
+    alignItems: 'center',
+    marginTop: 10,
+  },
   container: {
     flex: 1,
     backgroundColor: '#f2f2f2',
@@ -385,19 +619,12 @@ const styles = StyleSheet.create({
   },
   closeButton: {
     position: 'absolute',
-    top: 50,
-    left: 16,
+    top: 16,
+    left: 12,
     zIndex: 100,
     width: 44,
     height: 44,
-    borderRadius: 22,
-    backgroundColor: 'rgba(0,0,0,0.4)',
     alignItems: 'center',
-    justifyContent: 'center',
-  },
-  closeButtonContent: {
-    alignItems: 'center',
-    flex: 1,
     justifyContent: 'center',
   },
   closeCircle: {
@@ -409,7 +636,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   closeText: {
-    fontSize: 20,
+    fontSize: 26,
     color: '#fff',
   },
   editButton: {

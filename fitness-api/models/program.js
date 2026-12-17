@@ -12,14 +12,17 @@ const weekSchema = new mongoose.Schema({
 });
 
 const programSchema = new mongoose.Schema({
-  _id: String,
+  _id: {
+    type: String,
+    default: () => new mongoose.Types.ObjectId().toHexString(),
+  },
   title: String,
   category: String,
   description: String,
-  duration: String,
   frequency: String,
   time: String,
   image: String,
+  workoutHeaderImage: String,
   weeks: [weekSchema],
 });
 

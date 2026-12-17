@@ -6,6 +6,7 @@ type ThemeContextType = {
   setDarkMode: (value: boolean) => void;
   isAdmin: boolean;
   setIsAdmin: (value: boolean) => void;
+  logoutAdmin: () => Promise<void>;
 };
 
 const ThemeContext = createContext<ThemeContextType>({
@@ -13,6 +14,7 @@ const ThemeContext = createContext<ThemeContextType>({
   setDarkMode: () => {},
   isAdmin: false,
   setIsAdmin: () => {},
+  logoutAdmin: async () => {},
 });
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
@@ -38,8 +40,13 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     AsyncStorage.setItem('isAdmin', String(value));
   };
 
+  const logoutAdmin = async () => {
+    await AsyncStorage.multiRemove(['adminToken', 'isAdmin']);
+    setIsAdminState(false);
+  };
+
   return (
-    <ThemeContext.Provider value={{ darkMode, setDarkMode, isAdmin, setIsAdmin }}>
+    <ThemeContext.Provider value={{ darkMode, setDarkMode, isAdmin, setIsAdmin, logoutAdmin }}>
       {children}
     </ThemeContext.Provider>
   );

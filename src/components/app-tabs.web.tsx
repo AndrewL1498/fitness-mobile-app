@@ -22,7 +22,7 @@ export default function AppTabs() {
 
   return (
     <Tabs>
-      <TabSlot style={{ height: '100%' }} />
+      <TabSlot style={styles.tabSlot} />
       <TabList asChild>
         <CustomTabList hidden={isWorkoutScreen}>
           <TabTrigger name="home" href="/" asChild>
@@ -77,15 +77,18 @@ export function CustomTabList(props: TabListProps & { hidden?: boolean }) {
 }
 
 const styles = StyleSheet.create({
-tabListContainer: {
-  position: 'absolute',
-  bottom: 0,
-  width: '100%',
-  padding: Spacing.three,
-  justifyContent: 'center',
-  alignItems: 'center',
-  flexDirection: 'row',
-},
+  tabSlot: {
+    flex: 1,
+    minHeight: 0,
+  },
+  tabListContainer: {
+    flexShrink: 0,
+    width: '100%',
+    padding: Spacing.three,
+    justifyContent: 'center',
+    alignItems: 'center',
+    flexDirection: 'row',
+  },
   innerContainer: {
     paddingVertical: Spacing.two,
     paddingHorizontal: Spacing.five,

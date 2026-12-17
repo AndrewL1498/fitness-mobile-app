@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react';
-import { useRouter } from 'expo-router';
+import { useCallback, useState } from 'react';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import {
   View,
   Text,
@@ -7,107 +7,153 @@ import {
   TouchableOpacity,
   StyleSheet,
   TextInput,
+  Modal,
+  Image,
 } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useTheme } from '@/context/ThemeContext';
-import { fetchProgramsByCategory } from '@/services/api';
+import { DEFAULT_PROGRAM_CATEGORIES, deleteProgram, fetchAllPrograms, fetchProgramCategories, fetchProgramsByCategory } from '@/services/api';
 import NewProgramModal from '@/components/NewProgramModal';
 
-const FILTERS = ['Skills', 'Mobility', 'Cardio', 'Strength', 'Muscle Growth'];
+type ProgramCardInfo = { _id: string; title: string };
+type SearchProgram = ProgramCardInfo & { category?: string };
 
-const SECTIONS = [
-  { title: 'Start Here', category: 'Skills', data: [
-    { label: 'Intro to Training', id: 'start-here-intro' },
-    { label: 'How to Use the App', id: 'start-here-how-to' },
-    { label: 'Set Your Goals', id: 'start-here-goals' },
-  ]},
-  { title: 'Build Strength', category: 'Strength', data: [
-    { label: 'Beginner', id: 'build-strength-beginner' },
-    { label: 'Intermediate', id: 'build-strength-intermediate' },
-    { label: 'Advanced', id: 'build-strength-advanced' },
-  ]},
-  { title: 'Muscle Up', category: 'Skills', data: [
-    { label: 'Beginner', id: 'muscle-up-beginner' },
-    { label: 'Intermediate', id: 'muscle-up-intermediate' },
-    { label: 'Advanced', id: 'muscle-up-advanced' },
-  ]},
-  { title: 'Handstand', category: 'Skills', data: [
-    { label: 'Beginner', id: 'handstand-beginner' },
-    { label: 'Intermediate', id: 'handstand-intermediate' },
-    { label: 'Advanced', id: 'handstand-advanced' },
-  ]},
-  { title: 'Front Lever', category: 'Skills', data: [
-    { label: 'Beginner', id: 'front-lever-beginner' },
-    { label: 'Intermediate', id: 'front-lever-intermediate' },
-    { label: 'Advanced', id: 'front-lever-advanced' },
-  ]},
-  { title: 'Mobility', category: 'Mobility', data: [
-    { label: 'Hip Mobility', id: 'mobility-hip' },
-    { label: 'Shoulder Mobility', id: 'mobility-shoulder' },
-    { label: 'Full Body Flow', id: 'mobility-full-body' },
-  ]},
-];
-
-function WorkoutCard({ label, id, dark }: { label: string; id: string; dark: boolean }) {
+function WorkoutCard({ label, id, dark, image, onDelete }: {
+  label: string;
+  id: string;
+  dark: boolean;
+  image?: string | null;
+  onDelete?: () => void;
+}) {
   const router = useRouter();
 
   return (
-    <TouchableOpacity
-      style={[styles.card, dark && styles.darkCard]}
-      onPress={() => router.push(`/program/${encodeURIComponent(id)}` as any)}>
-      <View style={[styles.cardImagePlaceholder, dark && styles.darkCardImagePlaceholder]} />
-      <Text style={[styles.cardTitle, dark && styles.darkText]}>{label}</Text>
-    </TouchableOpacity>
+    <View style={[styles.card, dark && styles.darkCard]}>
+      <TouchableOpacity onPress={() => router.push(`/program/${encodeURIComponent(id)}` as any)}>
+        <View style={[styles.cardImagePlaceholder, dark && styles.darkCardImagePlaceholder]}>
+          {!!image && <Image source={{ uri: image }} style={styles.cardCover} resizeMode="cover" />}
+        </View>
+        <Text style={[styles.cardTitle, dark && styles.darkText]}>{label}</Text>
+      </TouchableOpacity>
+      {onDelete && (
+        <TouchableOpacity
+          accessibilityRole="button"
+          accessibilityLabel={`Delete ${label}`}
+          style={styles.deleteIcon}
+          onPress={onDelete}>
+          <Text style={[styles.deleteIconText, styles.deleteGlyph]}>×</Text>
+        </TouchableOpacity>
+      )}
+    </View>
   );
 }
 
-function SearchResultCard({ label, id, sectionTitle, dark }: { label: string; id: string; sectionTitle: string; dark: boolean }) {
-  const router = useRouter();
-
+function SearchResultCard({ label, category, dark, onPress }: {
+  label: string;
+  category?: string;
+  dark: boolean;
+  onPress: () => void;
+}) {
   return (
     <TouchableOpacity
       style={[styles.searchResultCard, dark && styles.darkCard]}
-      onPress={() => router.push(`/program/${encodeURIComponent(id)}` as any)}>
+      onPress={onPress}>
       <View style={[styles.searchResultImage, dark && styles.darkCardImagePlaceholder]} />
       <View style={styles.searchResultInfo}>
         <Text style={[styles.searchResultTitle, dark && styles.darkText]}>{label}</Text>
-        <Text style={[styles.searchResultSubtitle, dark && styles.darkSubText]}>{sectionTitle}</Text>
+        {!!category && <Text style={[styles.searchResultSubtitle, dark && styles.darkSubText]}>{category}</Text>}
       </View>
     </TouchableOpacity>
   );
 }
 
 export default function ExploreScreen() {
+  const router = useRouter();
+  const { category } = useLocalSearchParams<{ category?: string }>();
   const [activeFilter, setActiveFilter] = useState('Skills');
+  const [categories, setCategories] = useState(DEFAULT_PROGRAM_CATEGORIES);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
+  const [searchCatalog, setSearchCatalog] = useState<SearchProgram[] | null>(null);
+  const [searchError, setSearchError] = useState(false);
   const [programs, setPrograms] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [showNew, setShowNew] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<ProgramCardInfo | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
   const [refreshKey, setRefreshKey] = useState(0);
   const { darkMode: dark, isAdmin } = useTheme();
 
-  useEffect(() => {
+  const closeSearch = () => {
+    setSearchOpen(false);
+    setSearchQuery('');
+  };
+
+  const confirmDelete = async () => {
+    if (!isAdmin || !pendingDelete || deleting) return;
+    setDeleting(true);
+    setDeleteError('');
+    try {
+      const token = await AsyncStorage.getItem('adminToken');
+      if (!token) throw new Error('Sign out and sign back in as an admin to delete programs.');
+      await deleteProgram(pendingDelete._id, token);
+      setPrograms((current) => current.filter((program) => program._id !== pendingDelete._id));
+      setRefreshKey((key) => key + 1);
+      setPendingDelete(null);
+    } catch (error) {
+      setDeleteError(error instanceof Error ? error.message : 'Could not delete the program.');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  useFocusEffect(useCallback(() => {
+    let active = true;
+    fetchProgramCategories().then((names) => {
+      if (active) setCategories(names);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, []));
+
+  useFocusEffect(useCallback(() => {
+    if (category && categories.includes(category)) {
+      setActiveFilter(category);
+      setSearchOpen(false);
+      setSearchQuery('');
+    }
+  }, [category, categories]));
+
+  useFocusEffect(useCallback(() => {
+    let active = true;
     const loadPrograms = async () => {
       setLoading(true);
       const data = await fetchProgramsByCategory(activeFilter);
+      if (!active) return;
       setPrograms(data);
       setLoading(false);
     };
     loadPrograms();
-  }, [activeFilter, refreshKey]);
+    return () => { active = false; };
+  }, [activeFilter, refreshKey]));
 
-  const searchResults = SECTIONS.flatMap((section) =>
-    section.data
-      .filter(
-        (item) =>
-          item.label.toLowerCase().includes(searchQuery.toLowerCase()) ||
-          section.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
-          section.category.toLowerCase().includes(searchQuery.toLowerCase())
-      )
-      .map((item) => ({ label: item.label, id: item.id, sectionTitle: section.title }))
-  );
+  useFocusEffect(useCallback(() => {
+    if (!searchOpen) return;
+    let active = true;
+    setSearchCatalog(null);
+    setSearchError(false);
+    fetchAllPrograms({ throwOnError: true }).then((items) => {
+      if (active) setSearchCatalog(items);
+    }).catch(() => {
+      if (active) setSearchError(true);
+    });
+    return () => { active = false; };
+  }, [searchOpen, refreshKey]));
 
-  const isSearching = searchOpen && searchQuery.length > 0;
+  const query = searchQuery.trim().toLowerCase();
+  const searchResults = searchCatalog?.filter(
+    (program) => program.title.toLowerCase().includes(query)
+  ) ?? [];
 
   return (
     <ScrollView
@@ -120,43 +166,54 @@ export default function ExploreScreen() {
           <>
             <TextInput
               style={[styles.searchInput, dark && styles.darkSearchInput]}
-              placeholder="Search workouts, categories..."
+              placeholder="Search programs…"
               placeholderTextColor={dark ? '#888' : '#aaa'}
               value={searchQuery}
               onChangeText={setSearchQuery}
               autoFocus
             />
-            <TouchableOpacity onPress={() => {
-              setSearchOpen(false);
-              setSearchQuery('');
-            }}>
+            <TouchableOpacity onPress={closeSearch}>
               <Text style={[styles.searchIcon, dark && styles.darkText]}>✕</Text>
             </TouchableOpacity>
           </>
         ) : (
           <>
-            <View style={{ width: 30 }} />
+            <View style={styles.searchButton} />
             <Text style={[styles.heading, dark && styles.darkText]}>EXPLORE</Text>
-            <TouchableOpacity onPress={() => setSearchOpen(true)}>
-              <Text style={styles.searchIcon}>🔍</Text>
+            <TouchableOpacity
+              accessibilityRole="button"
+              accessibilityLabel="Search programs"
+              style={styles.searchButton}
+              onPress={() => setSearchOpen(true)}>
+              <View style={styles.searchGlyph}>
+                <View style={[styles.searchLens, dark && styles.darkSearchLens]} />
+                <View style={[styles.searchHandle, dark && styles.darkSearchHandle]} />
+              </View>
             </TouchableOpacity>
           </>
         )}
       </View>
 
       {/* Search Results */}
-      {isSearching ? (
+      {searchOpen ? (
         <View style={styles.searchResults}>
-          {searchResults.length === 0 ? (
+          {searchError ? (
+            <Text style={[styles.noResults, dark && styles.darkText]}>Could not load programs. Try reopening search.</Text>
+          ) : searchCatalog === null ? (
+            <Text style={[styles.noResults, dark && styles.darkText]}>Loading programs…</Text>
+          ) : searchResults.length === 0 ? (
             <Text style={[styles.noResults, dark && styles.darkText]}>No results found</Text>
           ) : (
-            searchResults.map((result, index) => (
+            searchResults.map((result) => (
               <SearchResultCard
-                key={index}
-                label={result.label}
-                id={result.id}
-                sectionTitle={result.sectionTitle}
+                key={result._id}
+                label={result.title}
+                category={result.category}
                 dark={dark}
+                onPress={() => {
+                  closeSearch();
+                  router.push({ pathname: '/program/[id]', params: { id: result._id } });
+                }}
               />
             ))
           )}
@@ -168,7 +225,7 @@ export default function ExploreScreen() {
             horizontal
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={styles.filterBar}>
-            {FILTERS.map((filter) => (
+            {categories.map((filter) => (
               <TouchableOpacity
                 key={filter}
                 style={[
@@ -207,6 +264,11 @@ export default function ExploreScreen() {
                     label={program.title}
                     id={program._id}
                     dark={dark}
+                    image={program.image}
+                    onDelete={isAdmin ? () => {
+                      setDeleteError('');
+                      setPendingDelete(program);
+                    } : undefined}
                   />
                 ))}
               </View>
@@ -222,20 +284,68 @@ export default function ExploreScreen() {
         </>
       )}
 
-      <NewProgramModal
-        visible={showNew}
-        dark={dark}
-        onClose={() => setShowNew(false)}
-        onCreated={(program) => {
-          setActiveFilter(program.category);
-          setRefreshKey((k) => k + 1);
-        }}
-      />
+      {showNew && (
+        <NewProgramModal
+          categories={categories}
+          onCategoryAdded={(name) => setCategories((current) => [...new Set([...current, name])])}
+          dark={dark}
+          onClose={() => setShowNew(false)}
+          onCreated={(program) => {
+            setActiveFilter(program.category);
+            setRefreshKey((k) => k + 1);
+          }}
+        />
+      )}
+      <Modal
+        visible={isAdmin && pendingDelete !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => { if (!deleting) setPendingDelete(null); }}>
+        <View style={styles.deleteBackdrop}>
+          <View style={[styles.deleteDialog, dark && styles.darkCard]} accessibilityViewIsModal>
+            <Text style={[styles.deleteTitle, dark && styles.darkText]}>
+              Delete {pendingDelete?.title}?
+            </Text>
+            <Text style={[styles.deleteDescription, dark && styles.darkSubText]}>
+              This permanently removes the program and its schedule.
+            </Text>
+            {deleteError ? <Text accessibilityRole="alert" style={styles.deleteError}>{deleteError}</Text> : null}
+            <View style={styles.deleteActions}>
+              <TouchableOpacity
+                accessibilityRole="button"
+                disabled={deleting}
+                style={styles.deleteAction}
+                onPress={() => setPendingDelete(null)}>
+                <Text style={[styles.deleteActionText, dark && styles.darkText]}>No</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                accessibilityRole="button"
+                disabled={deleting}
+                style={[styles.deleteAction, styles.deleteConfirm]}
+                onPress={confirmDelete}>
+                <Text style={[styles.deleteActionText, styles.deleteIconText]}>{deleting ? 'Deleting…' : 'Yes'}</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
+  deleteIcon: { position: 'absolute', top: 8, right: 8, width: 44, height: 44, borderRadius: 22, backgroundColor: '#333', alignItems: 'center', justifyContent: 'center' },
+  deleteIconText: { color: '#fff' },
+  deleteGlyph: { fontSize: 26, lineHeight: 28, fontWeight: '600' },
+  deleteBackdrop: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 20, backgroundColor: 'rgba(0,0,0,0.6)' },
+  deleteDialog: { width: '100%', maxWidth: 380, backgroundColor: '#fff', borderRadius: 14, padding: 20 },
+  deleteTitle: { fontSize: 20, fontWeight: '700', color: '#111' },
+  deleteDescription: { marginTop: 8, color: '#555' },
+  deleteError: { marginTop: 12, color: '#dc2626' },
+  deleteActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 8, marginTop: 16 },
+  deleteAction: { minWidth: 64, minHeight: 44, paddingHorizontal: 12, alignItems: 'center', justifyContent: 'center', borderRadius: 8 },
+  deleteConfirm: { backgroundColor: '#b91c1c' },
+  deleteActionText: { fontSize: 16, fontWeight: '600', color: '#111' },
   container: {
     flex: 1,
     backgroundColor: '#f9f9f9',
@@ -271,6 +381,21 @@ const styles = StyleSheet.create({
   searchIcon: {
     fontSize: 22,
   },
+  searchButton: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
+  searchGlyph: { width: 22, height: 22 },
+  searchLens: { width: 15, height: 15, borderWidth: 2, borderRadius: 8, borderColor: '#111' },
+  darkSearchLens: { borderColor: '#fff' },
+  searchHandle: {
+    position: 'absolute',
+    width: 9,
+    height: 2,
+    borderRadius: 1,
+    backgroundColor: '#111',
+    left: 11,
+    top: 15,
+    transform: [{ rotate: '45deg' }],
+  },
+  darkSearchHandle: { backgroundColor: '#fff' },
   searchInput: {
     flex: 1,
     fontSize: 16,
@@ -386,6 +511,7 @@ const styles = StyleSheet.create({
     height: 150,
     backgroundColor: '#d0d0d0',
   },
+  cardCover: { width: '100%', height: '100%' },
   darkCardImagePlaceholder: {
     backgroundColor: '#333',
   },

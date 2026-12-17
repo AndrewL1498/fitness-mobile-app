@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 import {
   View,
   Text,
@@ -6,11 +6,16 @@ import {
   TouchableOpacity,
   StyleSheet,
   Dimensions,
+  Image,
+  TextInput,
 } from 'react-native';
-import { useLocalSearchParams, useRouter, Link } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter, Link } from 'expo-router';
 import { useTheme } from '@/context/ThemeContext';
-import { fetchProgram } from '@/services/api';
-import { getCompletedWorkoutIds, setWorkoutCompleted } from '@/services/workoutProgress';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as ImagePicker from 'expo-image-picker';
+import { ImageManipulator, SaveFormat } from 'expo-image-manipulator';
+import { fetchProgram, getCachedProgram, loginAdmin, ProgramImageAuthError, saveProgramImage } from '@/services/api';
+import { getCompletedWorkoutIds } from '@/services/workoutProgress';
 import { useEffect } from 'react';
 
 const PROGRAMS: Record<string, any> = {
@@ -377,40 +382,75 @@ const PROGRAMS: Record<string, any> = {
 };
 
 export default function ProgramScreen() {
-  
   const { id, tab, completedWorkoutId } = useLocalSearchParams();
-  const { darkMode: dark } = useTheme();
+  return (
+    <ProgramDetails
+      key={id as string}
+      id={id as string}
+      showWorkouts={tab === 'workouts'}
+      completedWorkoutId={completedWorkoutId}
+    />
+  );
+}
+
+export function ProgramDetails({ id, showWorkouts, completedWorkoutId, preview }: {
+  id: string;
+  showWorkouts: boolean;
+  completedWorkoutId?: string | string[];
+  preview?: { program: any; completedIds: string[] };
+}) {
+  const { darkMode: dark, isAdmin } = useTheme();
   const router = useRouter();
   const [activeTab, setActiveTab] = useState<'Overview' | 'Workouts'>(
-    tab === 'workouts' ? 'Workouts' : 'Overview'
+    showWorkouts ? 'Workouts' : 'Overview'
   );
 
-const [program, setProgram] = useState<any>(null);
-const [loading, setLoading] = useState(true);
-const [completedWorkoutIds, setCompletedWorkoutIds] = useState<string[]>([]);
+const [program, setProgram] = useState<any>(() => preview?.program ?? getCachedProgram(id));
+const [loading, setLoading] = useState(!program);
+const [savingImage, setSavingImage] = useState(false);
+const [imageError, setImageError] = useState('');
+const [pendingPhoto, setPendingPhoto] = useState<{ id: string; image: string } | null>(null);
+const [photoUsername, setPhotoUsername] = useState('');
+const [photoPassword, setPhotoPassword] = useState('');
+const [completedWorkoutIds, setCompletedWorkoutIds] = useState<string[] | null>(preview?.completedIds ?? null);
 
-useEffect(() => {
+useFocusEffect(useCallback(() => {
+  if (preview) return;
+  let active = true;
+  const cached = getCachedProgram(id);
+  if (cached) setProgram({ ...cached });
   const loadProgram = async () => {
     const data = await fetchProgram(id as string);
-    setProgram(data);
-    setLoading(false);
+    if (active) {
+      if (data) setProgram(data);
+      setLoading(false);
+    }
   };
   loadProgram();
-}, [id]);
+  return () => { active = false; };
+}, [id, preview]));
 
 useEffect(() => {
-  if (tab === 'workouts') setActiveTab('Workouts');
-}, [tab]);
+  if (showWorkouts) setActiveTab('Workouts');
+}, [showWorkouts]);
 
-useEffect(() => {
-  getCompletedWorkoutIds().then(setCompletedWorkoutIds);
-}, [program, completedWorkoutId]);
+useFocusEffect(useCallback(() => {
+  if (preview) return;
+  let active = true;
+  setCompletedWorkoutIds(null);
+  getCompletedWorkoutIds().then((ids) => {
+    if (active) setCompletedWorkoutIds(ids);
+  });
+  return () => { active = false; };
+}, [id, completedWorkoutId, preview]));
 
 const getWorkoutId = (week: number, day: number) => `${id as string}-w${week}-d${day}`;
 
-const markIncomplete = async (workoutId: string) => {
-  await setWorkoutCompleted(workoutId, false);
-  setCompletedWorkoutIds((current) => current.filter((id) => id !== workoutId));
+const openDay = (workoutId: string, isRest: boolean) => {
+  router.push({
+    pathname: '/workout/[id]',
+    params: { id: workoutId, programId: id as string, ...(isRest ? { restDay: 'true' } : {}) },
+  });
 };
 
 if (loading) {
@@ -445,6 +485,84 @@ if (!program) {
   );
 }
 
+  const weeks: { week: number; days: { day: number; title: string; isRest: boolean }[] }[] =
+    program.weeks ?? [];
+  const schedule = weeks.flatMap(({ week, days }) =>
+    days.map((day) => ({ id: getWorkoutId(week, day.day), isRest: day.isRest }))
+  );
+  const completedDays = new Set(completedWorkoutIds);
+  const lastCompletedIndex = schedule.reduce(
+    (lastIndex, day, index) => completedDays.has(day.id) ? index : lastIndex,
+    -1
+  );
+  const resumeDay =
+    schedule[lastCompletedIndex + 1] ?? schedule.find((day) => !completedDays.has(day.id));
+  const canContinue = completedWorkoutIds !== null && !!resumeDay;
+  const isStart = activeTab === 'Overview' && lastCompletedIndex === -1;
+
+  const chooseProgramImage = async () => {
+    if (!isAdmin || savingImage) return;
+    setImageError('');
+    setSavingImage(true);
+    try {
+      // Open directly from the tap so the browser allows the file chooser.
+      const selection = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'] });
+      if (selection.canceled) return;
+
+      const photo = selection.assets[0];
+      const editor = ImageManipulator.manipulate(photo.uri);
+      if (Math.max(photo.width, photo.height) > 1200) {
+        editor.resize(photo.width >= photo.height ? { width: 1200 } : { height: 1200 });
+      }
+      const resized = await editor.renderAsync();
+      const file = await resized.saveAsync({ format: SaveFormat.JPEG, compress: 0.75, base64: true });
+      if (!file.base64) throw new Error('Could not read this photo. Try another image.');
+      const image = `data:image/jpeg;base64,${file.base64}`;
+      const programId = program._id;
+      const token = await AsyncStorage.getItem('adminToken');
+      if (token) {
+        try {
+          await uploadPhoto({ id: programId, image }, token);
+          return;
+        } catch (error) {
+          if (!(error instanceof ProgramImageAuthError)) throw error;
+        }
+      }
+      setPendingPhoto({ id: programId, image });
+    } catch (error) {
+      setImageError(error instanceof Error ? error.message : 'Could not save the program photo.');
+    } finally {
+      setSavingImage(false);
+    }
+  };
+
+  const uploadPhoto = async (photo: { id: string; image: string }, token: string) => {
+    await saveProgramImage(photo.id, photo.image, token);
+    setProgram((current: typeof program) =>
+      current?._id === photo.id ? { ...current, image: photo.image } : current
+    );
+    setPendingPhoto(null);
+  };
+
+  const signInAndSavePhoto = async () => {
+    if (!pendingPhoto || pendingPhoto.id !== program._id || savingImage) return;
+    setSavingImage(true);
+    setImageError('');
+    try {
+      const result = await loginAdmin(photoUsername.trim(), photoPassword);
+      if (!result?.token || result.isAdmin !== true) {
+        throw new Error(result === null ? 'Could not reach the API.' : 'Enter valid admin credentials.');
+      }
+      await AsyncStorage.setItem('adminToken', result.token);
+      await uploadPhoto(pendingPhoto, result.token);
+    } catch (error) {
+      setImageError(error instanceof Error ? error.message : 'Could not save the program photo.');
+    } finally {
+      setPhotoPassword('');
+      setSavingImage(false);
+    }
+  };
+
   return (
     <View style={[styles.container, dark && styles.darkContainer]}>
       {/* Header */}
@@ -478,12 +596,54 @@ if (!program) {
       <ScrollView style={styles.content} showsVerticalScrollIndicator={false}>
         {activeTab === 'Overview' ? (
           <View style={styles.overviewContent}>
-            {/* Hero Image Placeholder */}
-            {/* Hero Image Placeholder */}
-<View style={styles.heroImage}>
-  <Text style={styles.heroImageText}>📸</Text>
-  <Text style={styles.heroImageLabel}>{program.title}</Text>
-</View>
+            <TouchableOpacity
+              style={styles.heroImage}
+              disabled={!isAdmin || savingImage}
+              accessibilityRole={isAdmin ? 'button' : undefined}
+              accessibilityLabel={isAdmin ? 'Choose program photo' : undefined}
+              onPress={chooseProgramImage}>
+              {program.image ? (
+                <Image source={{ uri: program.image }} style={styles.programPhoto} resizeMode="cover" accessibilityLabel={program.title} />
+              ) : (
+                <Text style={styles.heroImageLabel}>{program.title}</Text>
+              )}
+              {isAdmin && (
+                <Text style={styles.imageAction}>
+                  {savingImage ? 'Choosing or saving…' : program.image ? 'Change photo' : 'Add photo'}
+                </Text>
+              )}
+            </TouchableOpacity>
+            {isAdmin && pendingPhoto?.id === program._id && (
+              <View style={[styles.card, dark && styles.darkCard]}>
+                <Text style={[styles.cardLabel, dark && styles.darkText]}>Sign in to save your selected photo</Text>
+                <TextInput
+                  accessibilityLabel="Admin username"
+                  placeholder="Admin username"
+                  placeholderTextColor="#888"
+                  autoCapitalize="none"
+                  value={photoUsername}
+                  onChangeText={setPhotoUsername}
+                  style={[styles.photoLoginInput, dark && styles.darkText]}
+                />
+                <TextInput
+                  accessibilityLabel="Admin password"
+                  placeholder="Admin password"
+                  placeholderTextColor="#888"
+                  secureTextEntry
+                  value={photoPassword}
+                  onChangeText={setPhotoPassword}
+                  style={[styles.photoLoginInput, dark && styles.darkText]}
+                />
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  style={[styles.startButton, styles.continueButton]}
+                  disabled={savingImage}
+                  onPress={signInAndSavePhoto}>
+                  <Text style={styles.startButtonText}>{savingImage ? 'Saving…' : 'Sign in and save photo'}</Text>
+                </TouchableOpacity>
+              </View>
+            )}
+            {!!imageError && <Text accessibilityRole="alert" style={dark ? styles.darkText : undefined}>{imageError}</Text>}
 
             {/* Description */}
             <View style={[styles.card, dark && styles.darkCard]}>
@@ -494,7 +654,10 @@ if (!program) {
             {/* Duration */}
             <View style={[styles.card, dark && styles.darkCard]}>
               <Text style={[styles.cardLabel, dark && styles.darkText]}>
-                Duration: <Text style={styles.cardValue}>{program.duration}</Text>
+                Duration:{' '}
+                <Text style={styles.cardValue}>
+                  {weeks.length === 1 ? '1 week' : `${weeks.length} weeks`}
+                </Text>
               </Text>
             </View>
 
@@ -507,41 +670,31 @@ if (!program) {
           </View>
         ) : (
           <View style={styles.workoutsContent}>
-            {program.weeks.map((weekData: any) => (
+            {weeks.map((weekData) => (
               <View key={weekData.week}>
                 <Text style={[styles.weekTitle, dark && styles.darkText]}>
                   WEEK {weekData.week}
                 </Text>
-                {weekData.days.map((day: any) => (
-                  (() => {
+                {weekData.days.map((day) => {
                     const workoutId = getWorkoutId(weekData.week, day.day);
-                    const completed = !day.isRest && completedWorkoutIds.includes(workoutId);
+                    const completed = completedDays.has(workoutId);
                     return (
-                      <View key={day.day} style={[styles.dayCard, dark && styles.darkCard, completed && styles.completedDayCard]}>
                         <TouchableOpacity
-                          style={styles.dayCardPressable}
-                          onPress={() =>
-                            !day.isRest &&
-                            router.push(`/workout/${encodeURIComponent(workoutId)}?programId=${encodeURIComponent(id as string)}` as any)
-                          }>
+                          key={day.day}
+                          accessibilityRole="button"
+                          style={[styles.dayCard, dark && styles.darkCard, completed && styles.completedDayCard]}
+                          onPress={() => openDay(workoutId, day.isRest)}>
                           <View>
                             <Text style={[styles.dayLabel, dark && styles.darkSubText]}>
                               Day {day.day}{completed ? ' · Complete' : ''}
                             </Text>
                             <Text style={[styles.dayTitle, dark && styles.darkText]}>
-                              {day.title.toUpperCase()}
+                              {(!day.isRest && program.workoutTitles?.[workoutId]?.trim()) || day.title}
                             </Text>
                           </View>
                         </TouchableOpacity>
-                        {completed && (
-                          <TouchableOpacity onPress={() => markIncomplete(workoutId)}>
-                            <Text style={styles.markIncompleteText}>Mark incomplete</Text>
-                          </TouchableOpacity>
-                        )}
-                      </View>
                     );
-                  })()
-                ))}
+                })}
               </View>
             ))}
           </View>
@@ -551,9 +704,27 @@ if (!program) {
 
       {/* Start Button */}
       <View style={styles.footer}>
-        <TouchableOpacity style={styles.startButton}>
+        <TouchableOpacity
+          accessibilityRole="button"
+          disabled={!canContinue}
+          style={[
+            styles.startButton,
+            canContinue && styles.continueButton,
+            !canContinue && styles.disabledStartButton,
+          ]}
+          onPress={() => {
+            if (resumeDay) openDay(resumeDay.id, resumeDay.isRest);
+          }}>
           <Text style={styles.startButtonText}>
-            {activeTab === 'Overview' ? 'Start Program' : 'Continue Program'}
+            {completedWorkoutIds === null
+              ? 'Loading progress…'
+              : schedule.length === 0
+                ? 'No scheduled days'
+                : !resumeDay
+                  ? 'Program Complete'
+                  : isStart
+                    ? 'Start Program'
+                    : 'Continue Program'}
           </Text>
         </TouchableOpacity>
       </View>
@@ -606,9 +777,16 @@ darkTabBar: { backgroundColor: '#121212', borderBottomColor: '#444' },
   alignItems: 'center',
   justifyContent: 'center',
 },
-heroImageText: {
-  fontSize: 48,
-  marginBottom: 8,
+programPhoto: { ...StyleSheet.absoluteFillObject, width: '100%', height: '100%' },
+photoLoginInput: { borderWidth: 1, borderColor: '#888', borderRadius: 8, padding: 10, color: '#111' },
+imageAction: {
+  position: 'absolute',
+  bottom: 12,
+  right: 12,
+  backgroundColor: '#222',
+  color: '#fff',
+  padding: 10,
+  borderRadius: 8,
 },
 heroImageLabel: {
   fontSize: 16,
@@ -640,9 +818,7 @@ heroImageLabel: {
     padding: 20,
     marginBottom: 10,
   },
-  dayCardPressable: { flex: 1 },
-  completedDayCard: { backgroundColor: '#777', opacity: 0.72 },
-  markIncompleteText: { color: '#fff', fontSize: 13, fontWeight: '600', marginTop: 10, textDecorationLine: 'underline' },
+  completedDayCard: { backgroundColor: '#595959' },
   dayLabel: { fontSize: 13, color: '#aaa', marginBottom: 4 },
   dayTitle: { fontSize: 16, fontWeight: 'bold', color: '#fff' },
   footer: { padding: 16, paddingBottom: 32 },
@@ -653,4 +829,6 @@ heroImageLabel: {
     alignItems: 'center',
   },
   startButtonText: { color: '#fff', fontSize: 16, fontWeight: 'bold' },
+  disabledStartButton: { opacity: 0.6 },
+  continueButton: { backgroundColor: '#dc2626' },
 });

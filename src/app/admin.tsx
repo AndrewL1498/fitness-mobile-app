@@ -1,11 +1,12 @@
 import { useState } from 'react';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { View, Text, TextInput, TouchableOpacity, StyleSheet } from 'react-native';
 import { useRouter } from 'expo-router';
 import { useTheme } from '@/context/ThemeContext';
 import { loginAdmin } from '@/services/api';
 
 export default function AdminLoginScreen() {
-  const { darkMode: dark, isAdmin, setIsAdmin } = useTheme();
+  const { darkMode: dark, isAdmin, setIsAdmin, logoutAdmin } = useTheme();
   const router = useRouter();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -14,7 +15,8 @@ export default function AdminLoginScreen() {
   const handleLogin = async () => {
     setError('');
     const result = await loginAdmin(username, password);
-    if (result?.token) {
+    if (result?.token && result.isAdmin === true) {
+      await AsyncStorage.setItem('adminToken', result.token);
       setIsAdmin(true);
       router.replace('/explore' as any);
     } else if (result === null) {
@@ -33,9 +35,10 @@ export default function AdminLoginScreen() {
         </TouchableOpacity>
         <TouchableOpacity
           style={[styles.button, { backgroundColor: '#ff3b30' }]}
-          onPress={() => setIsAdmin(false)}>
+          onPress={() => logoutAdmin().catch(() => setError('Could not log out. Try again.'))}>
           <Text style={styles.buttonText}>Log out</Text>
         </TouchableOpacity>
+        {!!error && <Text accessibilityRole="alert" style={styles.error}>{error}</Text>}
       </View>
     );
   }

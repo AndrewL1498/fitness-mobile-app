@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { Platform, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { Modal, Platform, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { WebView } from 'react-native-webview';
 import { useTheme } from '@/context/ThemeContext';
 import { fetchWorkout } from '@/services/api';
@@ -22,7 +22,7 @@ const getYouTubeEmbedUrl = (url: string) => {
 };
 
 export default function WorkoutSessionScreen() {
-  const { id, programId, session } = useLocalSearchParams();
+  const { id, programId, session } = useLocalSearchParams<{ id: string; programId?: string; session?: string }>();
   const router = useRouter();
   const { darkMode: dark } = useTheme();
   const [workout, setWorkout] = useState<any>(null);
@@ -30,6 +30,9 @@ export default function WorkoutSessionScreen() {
   const [exerciseIndex, setExerciseIndex] = useState(0);
   const [finished, setFinished] = useState(false);
   const [showVideo, setShowVideo] = useState(false);
+  const [confirmExit, setConfirmExit] = useState(false);
+  const [savingCompletion, setSavingCompletion] = useState(false);
+  const [completionError, setCompletionError] = useState('');
 
   useEffect(() => {
     const loadWorkout = async () => {
@@ -44,6 +47,8 @@ export default function WorkoutSessionScreen() {
     setExerciseIndex(0);
     setFinished(false);
     setShowVideo(false);
+    setConfirmExit(false);
+    setCompletionError('');
   }, [id, session]);
 
   const exercises = useMemo<SessionExercise[]>(
@@ -55,6 +60,11 @@ export default function WorkoutSessionScreen() {
   );
   const exercise = exercises[exerciseIndex];
   const videoEmbedUrl = getYouTubeEmbedUrl(exercise?.videoUrl ?? '');
+  const returnToWorkout = () =>
+    router.navigate({
+      pathname: '/workout/[id]',
+      params: { id, programId: programId ?? id.replace(/-w\d+-d\d+$/, '') },
+    });
   const returnToRoutine = () =>
     router.push(
       `/program/${encodeURIComponent(programId as string)}?tab=workouts${finished ? `&completedWorkoutId=${encodeURIComponent(id as string)}` : ''}` as any
@@ -95,9 +105,44 @@ export default function WorkoutSessionScreen() {
     <ScrollView
       style={styles.screen}
       contentContainerStyle={[styles.container, dark && styles.darkContainer]}>
-      <TouchableOpacity onPress={returnToRoutine}>
-        <Text style={styles.back}>Back to Routine</Text>
+      <TouchableOpacity
+        accessibilityRole="button"
+        accessibilityLabel="Go back"
+        style={styles.closeButton}
+        disabled={savingCompletion}
+        onPress={() => setConfirmExit(true)}>
+        <Text style={[styles.closeText, dark && styles.darkText]}>←</Text>
       </TouchableOpacity>
+      <Modal
+        visible={confirmExit}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setConfirmExit(false)}>
+        <View style={styles.dialogBackdrop}>
+          <View style={[styles.dialog, dark && styles.darkCard]} accessibilityViewIsModal>
+            <Text style={[styles.dialogTitle, dark && styles.darkText]}>
+              Are you sure you want to exit the workout?
+            </Text>
+            <View style={styles.dialogActions}>
+              <TouchableOpacity
+                accessibilityRole="button"
+                style={styles.dialogButton}
+                onPress={() => setConfirmExit(false)}>
+                <Text style={[styles.dialogText, dark && styles.darkText]}>No</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                accessibilityRole="button"
+                style={[styles.dialogButton, styles.dialogExitButton]}
+                onPress={() => {
+                  setConfirmExit(false);
+                  returnToWorkout();
+                }}>
+                <Text style={styles.primaryButtonText}>Yes</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
       <Text style={[styles.overline, dark && styles.darkSubText]}>WORKOUT IN PROGRESS</Text>
       <Text style={[styles.title, dark && styles.darkText]}>{workout.title}</Text>
       <Text style={[styles.progress, dark && styles.darkSubText]}>
@@ -139,13 +184,23 @@ export default function WorkoutSessionScreen() {
           <Text style={[styles.exerciseListReps, dark && styles.darkSubText]}>{item.reps}</Text>
         </TouchableOpacity>
       ))}
+      {!!completionError && (
+        <Text accessibilityRole="alert" style={[styles.completionError, dark && styles.darkText]}>
+          {completionError}
+        </Text>
+      )}
       <TouchableOpacity
-        style={styles.completeWorkoutButton}
+        style={[styles.completeWorkoutButton, savingCompletion && styles.disabled]}
+        disabled={savingCompletion}
         onPress={async () => {
-          await setWorkoutCompleted(id as string, true);
-          setFinished(true);
+          setSavingCompletion(true);
+          setCompletionError('');
+          const saved = await setWorkoutCompleted(id, true);
+          if (saved) setFinished(true);
+          else setCompletionError('Could not save workout completion. Try again.');
+          setSavingCompletion(false);
         }}>
-        <Text style={styles.primaryButtonText}>Complete Workout</Text>
+        <Text style={styles.primaryButtonText}>{savingCompletion ? 'Saving…' : 'Complete Workout'}</Text>
       </TouchableOpacity>
     </ScrollView>
   );
@@ -158,7 +213,31 @@ const styles = StyleSheet.create({
   centered: { alignItems: 'center', justifyContent: 'center' },
   darkText: { color: '#fff' },
   darkSubText: { color: '#aaa' },
-  back: { color: '#007AFF', fontSize: 15, fontWeight: '600', marginBottom: 28 },
+  closeButton: {
+    alignSelf: 'flex-start',
+    width: 44,
+    height: 44,
+    marginLeft: -8,
+    marginTop: -4,
+    marginBottom: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  closeText: { color: '#111', fontSize: 26 },
+  dialogBackdrop: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 20,
+    backgroundColor: 'rgba(0,0,0,0.6)',
+  },
+  dialog: { width: '100%', maxWidth: 360, padding: 20, borderRadius: 14, backgroundColor: '#fff' },
+  dialogTitle: { color: '#111', fontSize: 18, fontWeight: '600' },
+  dialogActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 8, marginTop: 18 },
+  dialogButton: { minWidth: 64, minHeight: 44, alignItems: 'center', justifyContent: 'center', borderRadius: 8 },
+  dialogExitButton: { backgroundColor: '#b91c1c' },
+  dialogText: { color: '#111', fontSize: 16, fontWeight: '600' },
+  completionError: { color: '#111', marginTop: 16 },
   overline: { color: '#777', fontSize: 12, fontWeight: '700', letterSpacing: 1.2 },
   title: { color: '#111', fontSize: 30, fontWeight: 'bold', marginTop: 8 },
   subtitle: { color: '#666', fontSize: 16, marginTop: 12, textAlign: 'center' },
